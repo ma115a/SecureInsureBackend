@@ -1,3 +1,16 @@
-
 node_modules
+
+# Secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime data (contains user data / password hashes) and logs
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+logs/
+*.log
