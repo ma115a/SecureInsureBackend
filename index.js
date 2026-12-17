@@ -12,11 +12,19 @@ const PDFDocument = require('pdfkit')
 const logger = require('./logger')
 
 
-const saltRounds = 5
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
+    throw new Error('JWT_SECRET must be set and at least 32 characters long')
+}
+if (!process.env.INTERNAL_API_KEY) {
+    throw new Error('INTERNAL_API_KEY must be set')
+}
+
+const saltRounds = 12
 const app = express()
 app.use(express.json())
 let db
-let paypalToken
+let paypalToken = null
+let paypalTokenExpiresAt = 0
 
 
 let pending2FA = {}
@@ -36,15 +44,80 @@ const transporer = nodemailer.createTransport({
     }
 })
 
-function createFingerprint(req) {
-    const userAgent = req.headers['user-agent'] || 'unknown'
-    const ip = req.ip || req.socket.remoteAddress
-    return crypto.createHash('sha256').update(userAgent + ip).digest('hex')
+// Requests are proxied through the SvelteKit server, so req.ip / user-agent are the
+// SvelteKit server's. The real client IP/UA is forwarded in headers, which are only
+// trusted when the request also carries the shared internal key.
+function isInternalRequest(req) {
+    const provided = req.headers['x-internal-key']
+    const expected = process.env.INTERNAL_API_KEY
+    return Boolean(expected && typeof provided === 'string' &&
+        provided.length === expected.length &&
+        crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected)))
 }
+
+function clientInfo(req) {
+    if (isInternalRequest(req) && req.headers['x-client-ip']) {
+        return {
+            ip: String(req.headers['x-client-ip']),
+            userAgent: String(req.headers['x-client-ua'] || 'unknown')
+        }
+    }
+    return {
+        ip: req.ip || req.socket.remoteAddress,
+        userAgent: req.headers['user-agent'] || 'unknown'
+    }
+}
+
+function createFingerprint(req) {
+    const { ip, userAgent } = clientInfo(req)
+    return crypto.createHash('sha256').update(`${userAgent}|${ip}`).digest('hex')
+}
+
+function safeEqual(a, b) {
+    const ba = Buffer.from(String(a))
+    const bb = Buffer.from(String(b))
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb)
+}
+
+
+// Simple in-memory failure counter (fixed window). Fine for a single backend instance.
+const RATE_WINDOW_MS = 15 * 60 * 1000
+const LIMITS = {
+    'login-user': 5,   // failed passwords per username
+    'login-ip': 20,    // failed passwords per client IP
+    '2fa-ip': 10       // failed 2FA codes per client IP
+}
+const MAX_2FA_ATTEMPTS = 5 // wrong codes before the pending 2FA is discarded
+const failures = new Map()
+
+function rateKey(kind, value) { return `${kind}:${value}` }
+
+function isBlocked(kind, value) {
+    const entry = failures.get(rateKey(kind, value))
+    if (!entry) return false
+    if (Date.now() > entry.resetAt) { failures.delete(rateKey(kind, value)); return false }
+    return entry.count >= LIMITS[kind]
+}
+
+function recordFailure(kind, value) {
+    const key = rateKey(kind, value)
+    const now = Date.now()
+    const entry = failures.get(key)
+    if (!entry || now > entry.resetAt) failures.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS })
+    else entry.count++
+}
+
+function clearFailures(kind, value) { failures.delete(rateKey(kind, value)) }
+
+setInterval(() => {
+    const now = Date.now()
+    for (const [key, entry] of failures) if (now > entry.resetAt) failures.delete(key)
+    for (const [user, record] of Object.entries(pending2FA)) if (now > record.codeExpiresAt) delete pending2FA[user]
+}, 60 * 1000).unref()
 
 function logToSiem(type, user, req, severity, details) {
     try {
-        const ip = req.ip || req.socket.remoteAddress
+        const { ip } = clientInfo(req)
         const url = req.originalUrl || req.url
         const method = req.method
         const timestamp = new Date().toISOString()
@@ -88,7 +161,7 @@ async function sendPolicyEmail(email, pdfBuffer, policyNumber) {
 
 
 function generate2FACode() {
-    return Math.floor(100000 + Math.random() * 900000).toString()
+    return crypto.randomInt(100000, 1000000).toString()
 }
 
 
@@ -112,6 +185,36 @@ function authenticateToken(req, res, next) {
         next()
     })
 
+}
+
+
+function requireAdmin(req, res, next) {
+    if (req.user?.userObject?.role !== 'admin') {
+        logToSiem('UNAUTHORIZED_ACCESS', req.user?.userObject?.username || 'unknown', req, 'high', 'Non-admin attempted admin endpoint')
+        return res.status(403).json({ success: false, message: "Forbidden" })
+    }
+    next()
+}
+
+
+function requireInternalKey(req, res, next) {
+    if (!isInternalRequest(req)) {
+        return res.status(403).json({ success: false, message: "Forbidden" })
+    }
+    next()
+}
+
+
+function createUser(req, { name, lastname, username, password, email }, isAdmin) {
+    return bcrypt.hash(password, saltRounds).then(hashedPassword => {
+        const insert = db.transaction(() => {
+            db.prepare('INSERT INTO user (username, password, name, lastname, email) VALUES (?, ?, ?, ?, ?)')
+                .run(username, hashedPassword, name, lastname, email)
+            db.prepare('INSERT INTO role (username, admin, regular) VALUES (?, ?, ?)')
+                .run(username, isAdmin ? 1 : 0, 1)
+        })
+        insert()
+    })
 }
 
 
@@ -155,31 +258,30 @@ function createPolicyPDF(row) {
 }
 
 
-async function getPayPalAccessToken() {
+async function getPayPalToken() {
+    // Reuse the cached token until 60s before it expires, then fetch a new one
+    if (paypalToken && Date.now() < paypalTokenExpiresAt - 60 * 1000) return paypalToken
 
-    try {
-        const auth = Buffer.from(`${process.env.PAYPAL_CLIENT}:${process.env.PAYPAL_SECRET}`).toString('base64')
-        const response = await fetch(`${process.env.PAYPAL_URL}/v1/oauth2/token`, {
-            method: "POST",
-            body: "grant_type=client_credentials",
-            headers: {
-                Authorization: `Basic ${auth}`,
-                "Content-Type": "application/x-www-form-urlencoded"
-            }
-        })
+    const auth = Buffer.from(`${process.env.PAYPAL_CLIENT}:${process.env.PAYPAL_SECRET}`).toString('base64')
+    const response = await fetch(`${process.env.PAYPAL_URL}/v1/oauth2/token`, {
+        method: "POST",
+        body: "grant_type=client_credentials",
+        headers: {
+            Authorization: `Basic ${auth}`,
+            "Content-Type": "application/x-www-form-urlencoded"
+        }
+    })
 
-        if (!response.ok) throw new Error('Paypal authentication failed')
-
-
-        const data = await response.json()
-        logger.info(data)
-        return data.access_token
-
-    } catch (error) {
-        logger.error(error)
-        throw error
-
+    if (!response.ok) {
+        logger.error(`PayPal authentication failed with status ${response.status}`)
+        throw new Error('PayPal authentication failed')
     }
+
+    const data = await response.json()
+    paypalToken = data.access_token
+    paypalTokenExpiresAt = Date.now() + Number(data.expires_in || 0) * 1000
+    logger.info(`PayPal access token obtained, valid for ${data.expires_in}s`)
+    return paypalToken
 }
 
 
@@ -199,80 +301,96 @@ app.post('/api/register', async (req, res) => {
             return res.status(400).json({ success: false, message: "Data missing!" })
         }
 
-        const hashedPassword = await bcrypt.hash(password, saltRounds)
-        const insertUser = db.prepare('INSERT INTO user (username, password, name, lastname, email) VALUES (?, ?, ?, ?, ?)')
-        const insertUserResult = insertUser.run(username, hashedPassword, name, lastname, email)
-
-
-        const { admin } = req.body
-
-        const insertRole = db.prepare('INSERT INTO role (username, admin, regular) VALUES (?, ?, ?)')
-        let insertRoleResult
-        if (admin) {
-            insertRoleResult = insertRole.run(username, 1, 1)
-        } else {
-            insertRoleResult = insertRole.run(username, 0, 1)
-        }
-
-        if (insertUserResult.changes == 1 && insertRoleResult.changes == 1) {
-            logger.info(`User registered successfully: ${username}`)
-            logToSiem('USER_REGISTRATION', username, req, 'info', 'New user registered')
-            return res.json({ success: true, message: "User added sucessfully!" })
-        }
+        // Public registration always creates a regular user; admins are created via /api/admin/users
+        await createUser(req, { name, lastname, username, password, email }, false)
+        logger.info(`User registered successfully: ${username}`)
+        logToSiem('USER_REGISTRATION', username, req, 'info', 'New user registered')
+        return res.json({ success: true, message: "User added sucessfully!" })
     } catch (error) {
+        if (error.code === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
+            return res.status(409).json({ success: false, message: "Username already taken" })
+        }
         logger.error(`Registration error: ${error.message}`)
         return res.status(500).json({ success: false, message: "Internal server error" })
     }
 })
 
 
+app.post('/api/admin/users', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { name, lastname, username, password, email, admin } = req.body
+
+        if (!username || !password || !name || !lastname || !email) {
+            return res.status(400).json({ success: false, message: "Data missing!" })
+        }
+
+        await createUser(req, { name, lastname, username, password, email }, !!admin)
+        logger.info(`User ${username} created by admin ${req.user.userObject.username} (admin=${!!admin})`)
+        logToSiem('USER_CREATED_BY_ADMIN', req.user.userObject.username, req, 'warning', `Created user ${username} (admin=${!!admin})`)
+        return res.json({ success: true, message: "User added sucessfully!" })
+    } catch (error) {
+        if (error.code === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
+            return res.status(409).json({ success: false, message: "Username already taken" })
+        }
+        logger.error(`Admin user creation error: ${error.message}`)
+        return res.status(500).json({ success: false, message: "Internal server error" })
+    }
+})
+
+
+// Used when the username doesn't exist so the response time doesn't reveal that
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), saltRounds)
+
 app.post('/api/login', async (req, res) => {
     try {
         const { username, password } = req.body
 
-        if (!username || !password) {
+        if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
             return res.status(400).json({ success: false, message: "Data missing!" })
         }
 
-        const getUser = db.prepare("SELECT * FROM user WHERE username = ?")
-        const user = getUser.get(username)
-
-
-        const passwordsMatch = await bcrypt.compare(password, user.password)
-
-        if (passwordsMatch) {
-            const getUserRole = db.prepare("SELECT * FROM role WHERE username = ?")
-            const userRoleDb = getUserRole.get(username)
-            let userRole
-            if (userRoleDb) {
-                if (userRoleDb.admin === 1) {
-                    userRole = 'admin'
-                } else userRole = 'regular'
-            }
-
-
-            const code2FA = generate2FACode()
-            await send2FA(user.email, `Your 2-factor auth code is: ${code2FA}`)
-            const codeExpiresAt = Date.now() + 5 * 60 * 1000
-
-            pending2FA[username] = { code2FA, codeExpiresAt, user }
-            logger.info(`Login successful, 2FA initiated for user: ${username}`)
-            return res.json({ success: true, message: "Proceed to 2FA verification", code2FA })
-        } else {
-            logger.warn(`Login failed: Invalid password for user ${username}`)
-            logToSiem('LOGIN_FAILURE', username, req, 'medium', 'Invalid password')
-            return res.json({ success: false, message: "Invalid username or password" })
+        const { ip } = clientInfo(req)
+        if (isBlocked('login-user', username) || isBlocked('login-ip', ip)) {
+            logger.warn(`Login blocked by rate limit for user ${username} from ${ip}`)
+            logToSiem('BRUTE_FORCE_BLOCKED', username, req, 'high', 'Too many failed login attempts')
+            return res.status(429).json({ success: false, message: "Too many failed attempts. Try again in 15 minutes." })
         }
 
+        const user = db.prepare("SELECT * FROM user WHERE username = ?").get(username)
+        const passwordsMatch = await bcrypt.compare(password, user ? user.password : DUMMY_HASH)
 
+        if (!user || !passwordsMatch) {
+            recordFailure('login-user', username)
+            recordFailure('login-ip', ip)
+            logger.warn(`Login failed for user ${username}`)
+            logToSiem('LOGIN_FAILURE', username, req, 'medium', user ? 'Invalid password' : 'Unknown username')
+            return res.status(401).json({ success: false, message: "Invalid username or password" })
+        }
 
+        clearFailures('login-user', username)
 
+        // Upgrade hashes created with the old, weaker cost factor
+        if (bcrypt.getRounds(user.password) < saltRounds) {
+            const upgraded = await bcrypt.hash(password, saltRounds)
+            db.prepare('UPDATE user SET password = ? WHERE username = ?').run(upgraded, username)
+            logger.info(`Password hash upgraded for user ${username}`)
+        }
 
+        const code2FA = generate2FACode()
+        await send2FA(user.email, `Your 2-factor auth code is: ${code2FA}`)
+
+        pending2FA[username] = {
+            code2FA,
+            codeExpiresAt: Date.now() + 5 * 60 * 1000,
+            attempts: 0,
+            fingerprint: createFingerprint(req) // 2FA must be completed from the same client
+        }
+        logger.info(`Login successful, 2FA initiated for user: ${username}`)
+        return res.json({ success: true, message: "Proceed to 2FA verification" })
     } catch (error) {
-        logger.error(error)
-
+        logger.error(`Login error: ${error.message}`)
+        return res.status(500).json({ success: false, message: "Internal server error" })
     }
-    res.send('OK')
 })
 
 app.post('/api/check-2fa', (req, res) => {
@@ -282,9 +400,16 @@ app.post('/api/check-2fa', (req, res) => {
         return res.status(400).json({ success: false, message: "Missing data" })
     }
 
+    const { ip } = clientInfo(req)
+    if (isBlocked('2fa-ip', ip)) {
+        logToSiem('BRUTE_FORCE_BLOCKED', username, req, 'high', 'Too many failed 2FA attempts from IP')
+        return res.status(429).json({ success: false, message: "Too many failed attempts. Try again in 15 minutes." })
+    }
+
     const record = pending2FA[username]
 
     if (!record) {
+        recordFailure('2fa-ip', ip)
         logger.warn(`2FA check failed: No pending code for ${username}`)
         logToSiem('2FA_FAILURE', username, req, 'low', 'No pending code found')
         return res.status(400).json({ success: false, message: "Code not found" })
@@ -297,31 +422,44 @@ app.post('/api/check-2fa', (req, res) => {
         return res.status(401).json({ success: false, message: "Code has expired" })
     }
 
-    if (record.code2FA === code) {
-
-        const getUser = db.prepare("SELECT u.username, u.name, u.lastname, r.admin, r.regular FROM user u INNER JOIN role r on u.username = r.username WHERE u.username = ?")
-        const user = getUser.get(username)
-
-        const role = user.admin === 1 ? 'admin' : 'regular'
-        const userObject = {
-            username: user.username,
-            name: user.name,
-            lastname: user.lastname,
-            role: role
-        }
-        delete pending2FA[username]
-        const fingerprint = createFingerprint(req)
-
-
-        const token = jwt.sign({ userObject, fingerprint }, process.env.JWT_SECRET, { expiresIn: '1h' })
-        logger.info(`2FA successful, token generated for user: ${username}`)
-        logToSiem('LOGIN_SUCCESS', username, req, 'info', '2FA successful, token generated')
-        return res.json({ success: true, message: "code good", token: token })
-    } else {
-        logger.warn(`2FA check failed: Invalid code for ${username}`)
-        logToSiem('2FA_FAILURE', username, req, 'medium', 'Invalid code')
-        return res.json({ success: false, message: "code bad" })
+    if (record.fingerprint !== createFingerprint(req)) {
+        recordFailure('2fa-ip', ip)
+        logToSiem('2FA_FAILURE', username, req, 'high', '2FA attempted from a different client than the login')
+        return res.status(401).json({ success: false, message: "Invalid code" })
     }
+
+    if (!safeEqual(record.code2FA, code)) {
+        record.attempts++
+        recordFailure('2fa-ip', ip)
+        if (record.attempts >= MAX_2FA_ATTEMPTS) {
+            delete pending2FA[username]
+            logger.warn(`2FA locked for ${username} after ${record.attempts} invalid codes`)
+            logToSiem('BRUTE_FORCE_BLOCKED', username, req, 'high', `2FA discarded after ${record.attempts} invalid codes`)
+            return res.status(401).json({ success: false, message: "Too many invalid codes. Please log in again." })
+        }
+        logger.warn(`2FA check failed: Invalid code for ${username}`)
+        logToSiem('2FA_FAILURE', username, req, 'medium', `Invalid code (attempt ${record.attempts})`)
+        return res.status(401).json({ success: false, message: "Invalid code" })
+    }
+
+    const getUser = db.prepare("SELECT u.username, u.name, u.lastname, r.admin, r.regular FROM user u INNER JOIN role r on u.username = r.username WHERE u.username = ?")
+    const user = getUser.get(username)
+
+    const role = user.admin === 1 ? 'admin' : 'regular'
+    const userObject = {
+        username: user.username,
+        name: user.name,
+        lastname: user.lastname,
+        role: role
+    }
+    delete pending2FA[username]
+    const fingerprint = createFingerprint(req)
+
+
+    const token = jwt.sign({ userObject, fingerprint }, process.env.JWT_SECRET, { expiresIn: '1h' })
+    logger.info(`2FA successful, token generated for user: ${username}`)
+    logToSiem('LOGIN_SUCCESS', username, req, 'info', '2FA successful, token generated')
+    return res.json({ success: true, message: "code good", token: token })
 })
 
 
@@ -330,7 +468,7 @@ app.get('/test', authenticateToken, (req, res) => {
 })
 
 
-app.post('/api/add-policy', authenticateToken, async (req, res) => {
+app.post('/api/add-policy', authenticateToken, requireAdmin, async (req, res) => {
     const { name, description, basePrice, baseCoverage, type, validFor } = req.body
 
     if (!name || !description || !basePrice || !baseCoverage || !type || !validFor) {
@@ -372,14 +510,10 @@ app.get('/api/policies', authenticateToken, async (req, res) => {
 })
 
 
-app.get('/api/user/policies', async (req, res) => {
+app.get('/api/user/policies', authenticateToken, async (req, res) => {
     try {
-
-
         const getPolicies = db.prepare('SELECT * FROM purchased_policy pu INNER JOIN policy p on pu.policy_id = p.id WHERE username = ?')
-        const authHeader = req.headers['authorization']
-        const token = authHeader && authHeader.split(' ')[1]
-        const user = jwt.verify(token, process.env.JWT_SECRET)
+        const user = req.user
         const policies = getPolicies.all(user.userObject.username)
         logger.info(`User policies fetched for ${user.userObject.username}`)
 
@@ -393,19 +527,22 @@ app.get('/api/user/policies', async (req, res) => {
 
 
 
-app.post('/api/create-order', async (req, res) => {
+app.post('/api/create-order', authenticateToken, async (req, res) => {
 
     const { policyId, amount } = req.body
+    const username = req.user.userObject.username
 
     try {
 
-        const getPolicy = db.prepare("SELECT base_price, valid_for from policy WHERE id = ?")
-        const policy = getPolicy.get(policyId)
+        const policy = db.prepare("SELECT name, base_price, valid_for from policy WHERE id = ?").get(policyId)
+        if (!policy) {
+            return res.status(404).json({ success: false, message: "Policy not found" })
+        }
 
-        if (policy.base_price != amount) {
-            logger.warn(`Price tampering detected for policy ${policyId}. Expected: ${policy.base_price}, Received: ${amount}`)
-            logToSiem('DATA_TAMPERING', 'unknown', req, 'critical', `Price mismatch: Expected ${policy.base_price}, got ${amount}`)
-            return res.json(400).json({ success: false, message: "Price has been tampered with" })
+        if (Number(amount) !== policy.base_price) {
+            logger.warn(`Price tampering detected for policy ${policyId} by ${username}. Expected: ${policy.base_price}, Received: ${amount}`)
+            logToSiem('DATA_TAMPERING', username, req, 'critical', `Price mismatch: Expected ${policy.base_price}, got ${amount}`)
+            return res.status(400).json({ success: false, message: "Price has been tampered with" })
         }
 
 
@@ -414,13 +551,14 @@ app.post('/api/create-order', async (req, res) => {
             method: 'POST',
             headers: {
                 "Content-Type": "application/json",
-                Authorization: `Bearer ${paypalToken}`
+                Authorization: `Bearer ${await getPayPalToken()}`
             },
             body: JSON.stringify({
                 intent: 'CAPTURE',
                 purchase_units: [{
-                    amount: { currency_code: 'USD', value: amount.toFixed(2) },
-                    description: `${policy.name}`
+                    // Always charge the price from the database, never the client-supplied value
+                    amount: { currency_code: 'USD', value: policy.base_price.toFixed(2) },
+                    description: policy.name
 
                 }],
                 application_context: {
@@ -430,24 +568,21 @@ app.post('/api/create-order', async (req, res) => {
             })
         })
 
-        const authHeader = req.headers['authorization']
-        const token = authHeader && authHeader.split(' ')[1]
-        const user = jwt.verify(token, process.env.JWT_SECRET)
-        const policyNumber = `SG-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-
         const order = await response.json()
-        // return res.status(response.status).json(order)
+        if (!response.ok || !order.id) {
+            logger.error(`PayPal order creation failed for policy ${policyId}: ${response.status} ${JSON.stringify(order)}`)
+            return res.status(502).json({ success: false, message: "Payment provider error" })
+        }
+
+        const policyNumber = `SG-${crypto.randomBytes(5).toString('hex').toUpperCase()}`
         const currentDate = new Date(Date.now())
         let expiry_date = new Date(currentDate.getTime())
         expiry_date.setDate(expiry_date.getDate() + Number(policy.valid_for))
 
         const addPolicy = db.prepare('INSERT INTO purchased_policy (purchase_id, policy_number, username, policy_id, status, issue_date, expiry_date) VALUES (?,?, ?, ?, ?, ?, ?)')
 
-        const addedPolicy = addPolicy.run(order.id, policyNumber, user.userObject.username, policyId, 'UNPAID', currentDate.toLocaleDateString(), expiry_date.toLocaleDateString())
-
-        if (addedPolicy.changes === 1) {
-            logger.info(`Order created for policy ${policyId} by user ${user.userObject.username}. Order ID: ${order.id}`)
-        }
+        addPolicy.run(order.id, policyNumber, username, policyId, 'UNPAID', currentDate.toLocaleDateString(), expiry_date.toLocaleDateString())
+        logger.info(`Order created for policy ${policyId} by user ${username}. Order ID: ${order.id}`)
 
         return res.status(response.status).json({ success: true, order })
 
@@ -459,13 +594,20 @@ app.post('/api/create-order', async (req, res) => {
 })
 
 
-app.post('/api/capture-order', async (req, res) => {
+app.post('/api/capture-order', authenticateToken, async (req, res) => {
     try {
+        // Only the user who created the order may capture it
+        const pending = db.prepare('SELECT username FROM purchased_policy WHERE purchase_id = ?').get(req.body.orderId)
+        if (!pending || pending.username !== req.user.userObject.username) {
+            logToSiem('UNAUTHORIZED_ACCESS', req.user.userObject.username, req, 'high', `Attempt to capture foreign/unknown order ${req.body.orderId}`)
+            return res.status(404).json({ success: false, message: "Order not found" })
+        }
+
         const response = await fetch(`${process.env.PAYPAL_URL}/v2/checkout/orders/${req.body.orderId}/capture`, {
             method: 'POST',
             headers: {
                 "Content-Type": "application/json",
-                Authorization: `Bearer ${paypalToken}`
+                Authorization: `Bearer ${await getPayPalToken()}`
             }
         })
 
@@ -478,13 +620,10 @@ app.post('/api/capture-order', async (req, res) => {
         }
 
 
-        if (captureData.status === 'COMPLETED') {
-            const authHeader = req.headers['authorization']
 
-            const token = authHeader && authHeader.split(' ')[1]
-            const user = jwt.verify(token, process.env.JWT_SECRET)
+        if (captureData.status === 'COMPLETED') {
             const updatePurchasedPolicy = db.prepare(`UPDATE purchased_policy SET status = ? WHERE purchase_id = ?`)
-            const updatedPurchasedPolicy = updatePurchasedPolicy.run('ACTIVE', captureData.id)
+            updatePurchasedPolicy.run('ACTIVE', captureData.id)
 
             logger.info(`Order captured successfully: ${captureData.id}. Policy status updated to ACTIVE.`)
 
@@ -509,12 +648,12 @@ app.post('/api/capture-order', async (req, res) => {
 
     } catch (error) {
         logger.error(`Error capturing order: ${error.message}`)
-        res.status(500)
+        res.status(500).json({ success: false, message: "Internal server error" })
     }
 })
 
 
-app.get('/api/users', async (req, res) => {
+app.get('/api/users', authenticateToken, requireAdmin, async (req, res) => {
     try {
 
         const getUsers = db.prepare("SELECT u.username, u.name, u.lastname, r.admin, r.regular FROM user u INNER JOIN role r on u.username = r.username")
@@ -539,6 +678,12 @@ app.get('/api/policy/download/:policyNumber', authenticateToken, async (req, res
 
         const policy = query.get(policyNumber)
 
+        const requester = req.user.userObject
+        if (!policy || (policy.username !== requester.username && requester.role !== 'admin')) {
+            if (policy) logToSiem('UNAUTHORIZED_ACCESS', requester.username, req, 'high', `Attempt to download foreign policy ${policyNumber}`)
+            return res.status(404).json({ success: false, message: "Policy not found" })
+        }
+
         const pdfBuffer = await createPolicyPDF(policy)
         logger.info(`Policy PDF downloaded: ${policyNumber} by ${req.user.userObject.username}`)
         res.setHeader('Content-Type', 'application/pdf')
@@ -552,7 +697,7 @@ app.get('/api/policy/download/:policyNumber', authenticateToken, async (req, res
 })
 
 
-app.post('/api/siem/log', async (req, res) => {
+app.post('/api/siem/log', requireInternalKey, async (req, res) => {
 
     const { type, user, ip, url, method, severity, details, timestamp } = req.body
     if (!type || !user || !ip || !url || !method || !severity || !details || !timestamp) {
@@ -572,7 +717,7 @@ app.post('/api/siem/log', async (req, res) => {
     }
 })
 
-app.get('/api/siem/logs', async (req, res) => {
+app.get('/api/siem/logs', authenticateToken, requireAdmin, async (req, res) => {
 
     try {
         const getLogs = db.prepare('SELECT * FROM siem')
@@ -588,15 +733,22 @@ app.get('/api/siem/logs', async (req, res) => {
 })
 
 const PORT = 8443
-https.createServer(sslOptions, app).listen(PORT, async () => {
-    try {
 
-        db = new Database('./SecureInsure.db')
-        logger.info(`Server running on port ${PORT}`)
-        logger.info("database connected")
-        paypalToken = await getPayPalAccessToken()
-        logger.info(paypalToken)
+// Open the database before accepting requests; without it the server is useless, so exit.
+try {
+    db = new Database(path.join(__dirname, 'SecureInsure.db'), { fileMustExist: true })
+    logger.info("database connected")
+} catch (error) {
+    logger.error(`Failed to open database: ${error.message}`)
+    process.exit(1)
+}
+
+https.createServer(sslOptions, app).listen(PORT, async () => {
+    logger.info(`Server running on port ${PORT}`)
+    try {
+        await getPayPalToken()
     } catch (error) {
-        logger.error(error)
+        // Not fatal: getPayPalToken() retries on the next payment request
+        logger.error(`Initial PayPal authentication failed: ${error.message}`)
     }
 })
